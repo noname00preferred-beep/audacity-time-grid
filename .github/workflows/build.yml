@@ -1,0 +1,31 @@
+name: Build Audacity with beat grid
+on: workflow_dispatch
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - name: Keep Unix line endings so the patch applies
+        run: git config --global core.autocrlf false
+      - name: Get the patch
+        uses: actions/checkout@v4
+      - name: Get Audacity 3.7.9
+        uses: actions/checkout@v4
+        with:
+          repository: audacity/audacity
+          ref: Audacity-3.7.9
+          path: audacity
+      - name: Apply the beat grid changes
+        run: git -C audacity apply ../beatgrid.patch
+      - name: Configure
+        run: cmake -S audacity -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CONFIGURATION_TYPES=Release
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Collect the program
+        run: cmake --install build --config Release --prefix AudacityBeatGrid
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: AudacityBeatGrid-windows
+          path: AudacityBeatGrid
+          if-no-files-found: error
