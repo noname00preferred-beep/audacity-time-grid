@@ -1,0 +1,894 @@
+diff --git a/libraries/lib-wave-track/BeatGridAnchors.cpp b/libraries/lib-wave-track/BeatGridAnchors.cpp
+new file mode 100644
+index 0000000..28e66e7
+--- /dev/null
++++ b/libraries/lib-wave-track/BeatGridAnchors.cpp
+@@ -0,0 +1,114 @@
++/*  SPDX-License-Identifier: GPL-2.0-or-later */
++#include "BeatGridAnchors.h"
++
++#include <algorithm>
++#include <locale>
++#include <sstream>
++#include "XMLAttributeValueView.h"
++#include "XMLWriter.h"
++
++static WaveClip::Attachments::RegisteredFactory sKey{ [](WaveClip &) {
++   return std::make_unique<BeatGridAnchors>();
++} };
++
++static constexpr auto BeatGrid_attr = "beatgrid";
++
++BeatGridAnchors &BeatGridAnchors::Get(WaveClip &clip)
++{
++   return clip.Attachments::Get<BeatGridAnchors>(sKey);
++}
++
++const BeatGridAnchors &BeatGridAnchors::Get(const WaveClip &clip)
++{
++   return Get(const_cast<WaveClip &>(clip));
++}
++
++auto BeatGridAnchors::ToTimes(const WaveClip &clip) -> std::vector<Line>
++{
++   const auto start = clip.GetSequenceStartTime();
++   const auto ratio = clip.GetStretchRatio();
++   auto result = Get(clip).lines;
++   for (auto &line : result)
++      line.pos = start + line.pos * ratio;
++   return result;
++}
++
++void BeatGridAnchors::FromTimes(WaveClip &clip, const std::vector<Line> &times)
++{
++   const auto start = clip.GetSequenceStartTime();
++   const auto ratio = clip.GetStretchRatio();
++   auto &lines = Get(clip).lines;
++   lines = times;
++   for (auto &line : lines)
++      line.pos = (line.pos - start) / ratio;
++}
++
++BeatGridAnchors::~BeatGridAnchors() = default;
++
++std::unique_ptr<WaveClipListener> BeatGridAnchors::Clone() const
++{
++   return std::make_unique<BeatGridAnchors>(*this);
++}
++
++void BeatGridAnchors::MarkChanged() noexcept {}
++void BeatGridAnchors::Invalidate() {}
++
++void BeatGridAnchors::WriteXMLAttributes(XMLWriter &writer) const
++{
++   if (lines.empty())
++      return;
++   std::ostringstream stream;
++   stream.imbue(std::locale::classic());
++   stream.precision(12);
++   for (const auto &line : lines)
++      stream << line.pos << ' ' << (line.bar ? 1 : 0) << ' ';
++   writer.WriteAttr(BeatGrid_attr, wxString::FromAscii(stream.str().c_str()));
++}
++
++bool BeatGridAnchors::HandleXMLAttribute(
++   const std::string_view &attr, const XMLAttributeValueView &valueView)
++{
++   if (attr != BeatGrid_attr)
++      return false;
++   std::istringstream stream{
++      std::string{ valueView.ToWString().ToUTF8() } };
++   stream.imbue(std::locale::classic());
++   lines.clear();
++   double pos;
++   int bar;
++   while (stream >> pos >> bar)
++      lines.push_back({ pos, bar != 0 });
++   return true;
++}
++
++void BeatGridAnchors::Delete(double a, double b)
++{
++   if (b <= a)
++      return;
++   // half a millisecond of tolerance for rounding to samples
++   constexpr double eps = 0.0005;
++   std::vector<Line> result;
++   for (auto line : lines) {
++      if (line.pos < a - eps)
++         result.push_back(line);
++      else if (line.pos >= b - eps) {
++         line.pos -= b - a;
++         result.push_back(line);
++      }
++   }
++   lines.swap(result);
++}
++
++void BeatGridAnchors::Insert(
++   double at, double len, const std::vector<Line> &other)
++{
++   constexpr double eps = 0.0005;
++   for (auto &line : lines)
++      if (line.pos >= at - eps)
++         line.pos += len;
++   for (const auto &line : other)
++      if (line.pos >= -eps && line.pos < len - eps)
++         lines.push_back({ line.pos + at, line.bar });
++   std::sort(lines.begin(), lines.end(),
++      [](const Line &x, const Line &y) { return x.pos < y.pos; });
++}
+diff --git a/libraries/lib-wave-track/BeatGridAnchors.h b/libraries/lib-wave-track/BeatGridAnchors.h
+new file mode 100644
+index 0000000..b94e07f
+--- /dev/null
++++ b/libraries/lib-wave-track/BeatGridAnchors.h
+@@ -0,0 +1,37 @@
++/*  SPDX-License-Identifier: GPL-2.0-or-later
++    Beat grid lines attached to a clip, so that they follow its audio. */
++#pragma once
++
++#include <memory>
++#include <vector>
++#include "WaveClip.h"
++
++//! Positions are unstretched seconds from the start of the clip's sequence,
++//! so moving, trimming and changing speed need no updates
++struct WAVE_TRACK_API BeatGridAnchors final : WaveClipListener
++{
++   struct Line { double pos; bool bar; };
++
++   static BeatGridAnchors &Get(WaveClip &clip);
++   static const BeatGridAnchors &Get(const WaveClip &clip);
++
++   //! Lines of the clip, as project times
++   static std::vector<Line> ToTimes(const WaveClip &clip);
++   //! Replace the lines of the clip, given project times
++   static void FromTimes(WaveClip &clip, const std::vector<Line> &times);
++
++   ~BeatGridAnchors() override;
++   std::unique_ptr<WaveClipListener> Clone() const override;
++   void MarkChanged() noexcept override;
++   void Invalidate() override;
++   void WriteXMLAttributes(XMLWriter &writer) const override;
++   bool HandleXMLAttribute(const std::string_view &attr,
++      const XMLAttributeValueView &valueView) override;
++
++   //! Audio in [a, b) was removed
++   void Delete(double a, double b);
++   //! len seconds of audio, carrying other's lines, were inserted at `at`
++   void Insert(double at, double len, const std::vector<Line> &other);
++
++   std::vector<Line> lines;
++};
+diff --git a/libraries/lib-wave-track/CMakeLists.txt b/libraries/lib-wave-track/CMakeLists.txt
+index 0434809..7bdf9b9 100644
+--- a/libraries/lib-wave-track/CMakeLists.txt
++++ b/libraries/lib-wave-track/CMakeLists.txt
+@@ -17,6 +17,8 @@ and WaveTrackSink make new WaveTrack objects.
+ ]]
+ 
+ set( SOURCES
++   BeatGridAnchors.cpp
++   BeatGridAnchors.h
+    SampleBlock.cpp
+    SampleBlock.h
+    Sequence.cpp
+diff --git a/libraries/lib-wave-track/WaveClip.cpp b/libraries/lib-wave-track/WaveClip.cpp
+index 63ac2d7..3ff868d 100644
+--- a/libraries/lib-wave-track/WaveClip.cpp
++++ b/libraries/lib-wave-track/WaveClip.cpp
+@@ -14,6 +14,7 @@
+ 
+ *//*******************************************************************/
+ #include "WaveClip.h"
++#include "BeatGridAnchors.h"
+ 
+ #include <math.h>
+ #include <numeric>
+@@ -1005,6 +1006,8 @@ bool WaveClip::HandleXMLTag(const std::string_view& tag, const AttributesList &a
+             if(value.IsStringView())
+                SetName(value.ToWString());
+          }
++         else if (attr == "beatgrid")
++            BeatGridAnchors::Get(*this).HandleXMLAttribute(attr, value);
+          else if (Attachments::FindIf(
+             [&](WaveClipListener &listener){
+                return listener.HandleXMLAttribute(attr, value); }
+@@ -1212,6 +1215,9 @@ bool WaveClip::Paste(double t0, const WaveClip& o)
+    // Assume Strong-guarantee from Sequence::Paste
+    for (size_t ii = 0, width = NChannels(); ii < width; ++ii)
+       mSequences[ii]->Paste(s0, newClip->mSequences[ii].get());
++   BeatGridAnchors::Get(*this).Insert(s0.as_double() / mRate,
++      newClip->GetSequenceSamplesCount().as_double() / mRate,
++      BeatGridAnchors::Get(*newClip).lines);
+ 
+    // Assume No-fail-guarantee in the remaining
+ 
+@@ -1254,6 +1260,8 @@ void WaveClip::InsertSilence( double t, double len, double *pEnvelopeValue )
+    // use Strong-guarantee
+    for (auto &pSequence : mSequences)
+       pSequence->InsertSilence(s0, slen);
++   BeatGridAnchors::Get(*this).Insert(
++      s0.as_double() / mRate, slen.as_double() / mRate, {});
+ 
+    // use No-fail-guarantee in the rest
+    finisher.Commit();
+@@ -1359,6 +1367,8 @@ auto WaveClip::ClearSequence(double t0, double t1) -> ClearSequenceFinisher
+    // use Strong-guarantee
+    for (auto &pSequence : mSequences)
+       pSequence->Delete(s0, s1 - s0);
++   BeatGridAnchors::Get(*this).Delete(
++      s0.as_double() / mRate, s1.as_double() / mRate);
+ 
+    return { this, t0, t1, clip_t0, clip_t1 };
+ }
+@@ -1466,6 +1476,8 @@ void WaveClip::ClearAndAddCutLine(double t0, double t1)
+    // use Weak-guarantee
+    for (auto &pSequence : mSequences)
+       pSequence->Delete(s0, s1-s0);
++   BeatGridAnchors::Get(*this).Delete(
++      s0.as_double() / mRate, s1.as_double() / mRate);
+ 
+    // Collapse envelope
+    auto sampleTime = 1.0 / GetRate();
+diff --git a/libraries/lib-wave-track/WaveTrack.cpp b/libraries/lib-wave-track/WaveTrack.cpp
+index f42a746..3bf2d67 100644
+--- a/libraries/lib-wave-track/WaveTrack.cpp
++++ b/libraries/lib-wave-track/WaveTrack.cpp
+@@ -29,6 +29,9 @@ from the project that will own the track.
+ #include "WaveTrack.h"
+ 
+ #include "WaveClip.h"
++#include "BeatGridAnchors.h"
++#include <algorithm>
++#include <cmath>
+ 
+ #include <wx/defs.h>
+ #include <wx/debug.h>
+@@ -86,6 +89,7 @@ WaveTrack::IntervalHolder GetRenderedCopy(
+    const auto dst = std::make_shared<Interval>(
+       interval.NChannels(), factory, format, interval.GetRate());
+ 
++   const auto gridLines = BeatGridAnchors::ToTimes(interval);
+    const auto originalPlayStartTime = interval.GetPlayStartTime();
+    const auto originalPlayEndTime = interval.GetPlayEndTime();
+    const auto stretchRatio = interval.GetStretchRatio();
+@@ -165,6 +169,8 @@ WaveTrack::IntervalHolder GetRenderedCopy(
+    success = true;
+ 
+    assert(!dst->HasPitchOrSpeed());
++   dst->SetSequenceStartTime(originalPlayStartTime);
++   BeatGridAnchors::FromTimes(*dst, gridLines);
+    return dst;
+ }
+ }
+@@ -1344,6 +1350,22 @@ void WaveTrack::ClearAndPasteAtSameTempo(
+    // This is not a split-cut operation.
+    constexpr auto split = false;
+ 
++   // Beat grid lines of audio that an effect rewrites without changing its
++   // timing are remembered and put back afterwards
++   std::vector<BeatGridAnchors::Line> gridLines;
++   bool srcHasLines = false;
++   for (const auto &&clip : src.Intervals())
++      srcHasLines |= !BeatGridAnchors::Get(*clip).lines.empty();
++   const bool keepGridLines = !srcHasLines && !effectWarper &&
++      std::abs((t1 - t0) - endTime) < 0.001;
++   if (keepGridLines)
++      for (const auto &&clip : track.Intervals())
++         for (const auto &line : BeatGridAnchors::ToTimes(*clip))
++            if (line.pos >= t0 && line.pos < t1 &&
++               line.pos >= clip->GetPlayStartTime() &&
++               line.pos < clip->GetPlayEndTime())
++               gridLines.push_back(line);
++
+    // Now, clear the selection
+    track.HandleClear(t0, t1, false, split, clearByTrimming);
+ 
+@@ -1520,6 +1542,20 @@ void WaveTrack::ClearAndPasteAtSameTempo(
+          }
+       }
+    }
++
++   if (!gridLines.empty())
++      for (const auto &&clip : track.Intervals()) {
++         auto lines = BeatGridAnchors::ToTimes(*clip);
++         for (const auto &line : gridLines)
++            if (line.pos >= clip->GetPlayStartTime() &&
++               line.pos < clip->GetPlayEndTime() &&
++               std::none_of(lines.begin(), lines.end(), [&](const auto &other){
++                  return std::abs(other.pos - line.pos) < 0.001; }))
++               lines.push_back(line);
++         std::sort(lines.begin(), lines.end(),
++            [](const auto &a, const auto &b){ return a.pos < b.pos; });
++         BeatGridAnchors::FromTimes(*clip, lines);
++      }
+ }
+ 
+ /*! @excsafety{Strong} */
+diff --git a/src/BeatGrid.cpp b/src/BeatGrid.cpp
+new file mode 100644
+index 0000000..7067c0c
+--- /dev/null
++++ b/src/BeatGrid.cpp
+@@ -0,0 +1,145 @@
++/*  SPDX-License-Identifier: GPL-2.0-or-later */
++#include "BeatGrid.h"
++
++#include <algorithm>
++#include <cmath>
++#include "Project.h"
++#include "ProjectHistory.h"
++#include "ProjectTimeSignature.h"
++#include "TrackPanel.h"
++#include "WaveTrack.h"
++#include "XMLAttributeValueView.h"
++#include "XMLWriter.h"
++
++static const AudacityProject::AttachedObjects::RegisteredFactory sKey{
++   [](AudacityProject &) { return std::make_shared<BeatGrid>(); }
++};
++
++BeatGrid &BeatGrid::Get(AudacityProject &project)
++{
++   return project.AttachedObjects::Get<BeatGrid>(sKey);
++}
++
++const BeatGrid &BeatGrid::Get(const AudacityProject &project)
++{
++   return Get(const_cast<AudacityProject &>(project));
++}
++
++bool BeatGrid::IsLocked(const AudacityProject &project) const
++{
++   if (!locked)
++      return false;
++   for (auto pTrack : TrackList::Get(project).Any<const WaveTrack>())
++      for (const auto &&clip : pTrack->Intervals())
++         if (!BeatGridAnchors::Get(*clip).lines.empty())
++            return true;
++   return false;
++}
++
++double BeatGrid::BeatLength(const AudacityProject &project) const
++{
++   if (snapToTimeline)
++      return ProjectTimeSignature::Get(project).GetBeatDuration();
++   return 60.0 / bpm;
++}
++
++long BeatGrid::NearestIndex(const AudacityProject &project, double t) const
++{
++   const auto origin = snapToTimeline ? 0.0 : offset;
++   return std::lround((t - origin) / BeatLength(project));
++}
++
++std::vector<BeatGridAnchors::Line> BeatGrid::Lines(
++   const AudacityProject &project, double t0, double t1) const
++{
++   std::vector<BeatGridAnchors::Line> result;
++   if (IsLocked(project)) {
++      // The first wave track that has lines gives the grid for all tracks
++      for (auto pTrack : TrackList::Get(project).Any<const WaveTrack>()) {
++         bool found = false;
++         for (const auto &&clip : pTrack->Intervals())
++            for (const auto &line : BeatGridAnchors::ToTimes(*clip)) {
++               found = true;
++               if (line.pos >= t0 && line.pos < t1 &&
++                  line.pos >= clip->GetPlayStartTime() - 0.0005 &&
++                  line.pos < clip->GetPlayEndTime() - 0.0005)
++                  result.push_back(line);
++            }
++         if (found)
++            break;
++      }
++      std::sort(result.begin(), result.end(),
++         [](const auto &a, const auto &b){ return a.pos < b.pos; });
++      return result;
++   }
++
++   const auto length = BeatLength(project);
++   const auto origin = snapToTimeline ? 0.0 : offset;
++   const long perBar = snapToTimeline
++      ? ProjectTimeSignature::Get(project).GetUpperTimeSignature()
++      : beatsPerBar;
++   t0 = std::max(t0, 0.0);
++   for (auto k = static_cast<long>(std::ceil((t0 - origin) / length));
++      origin + k * length < t1; ++k)
++      result.push_back(
++         { origin + k * length, ((k % perBar) + perBar) % perBar == 0 });
++   return result;
++}
++
++void BeatGrid::Lock(AudacityProject &project)
++{
++   locked = false;
++   double end = 0;
++   for (auto pTrack : TrackList::Get(project).Any<WaveTrack>())
++      for (const auto &&clip : pTrack->Intervals())
++         end = std::max(end, clip->GetSequenceEndTime());
++   const auto all = Lines(project, 0, end);
++   for (auto pTrack : TrackList::Get(project).Any<WaveTrack>())
++      for (const auto &&clip : pTrack->Intervals()) {
++         std::vector<BeatGridAnchors::Line> mine;
++         for (const auto &line : all)
++            if (line.pos >= clip->GetSequenceStartTime() - 0.0005 &&
++               line.pos < clip->GetSequenceEndTime())
++               mine.push_back(line);
++         BeatGridAnchors::FromTimes(*clip, mine);
++      }
++   locked = true;
++}
++
++void BeatGrid::Changed(AudacityProject &project, bool save)
++{
++   if (save)
++      ProjectHistory::Get(project).ModifyState(true);
++   TrackPanel::Get(project).Refresh(false);
++}
++
++static ProjectFileIORegistry::AttributeWriterEntry entry {
++   [](const AudacityProject &project, XMLWriter &xmlFile){
++      auto &grid = BeatGrid::Get(project);
++      xmlFile.WriteAttr(wxT("beatgrid_visible"), grid.visible);
++      xmlFile.WriteAttr(wxT("beatgrid_locked"), grid.locked);
++      xmlFile.WriteAttr(wxT("beatgrid_snap"), grid.snapToTimeline);
++      xmlFile.WriteAttr(wxT("beatgrid_bpm"), grid.bpm, 12);
++      xmlFile.WriteAttr(wxT("beatgrid_offset"), grid.offset, 12);
++      xmlFile.WriteAttr(wxT("beatgrid_beats"), grid.beatsPerBar);
++   }
++};
++
++static ProjectFileIORegistry::AttributeReaderEntries entries {
++   (BeatGrid & (*)(AudacityProject&)) & BeatGrid::Get,
++   {
++      { "beatgrid_visible", [](auto &grid, auto value)
++        { grid.visible = value.Get(false); } },
++      { "beatgrid_locked", [](auto &grid, auto value)
++        { grid.locked = value.Get(false); } },
++      { "beatgrid_snap", [](auto &grid, auto value)
++        { grid.snapToTimeline = value.Get(false); } },
++      { "beatgrid_bpm", [](auto &grid, auto value)
++        { const auto bpm = value.Get(120.0);
++          if (bpm >= 20 && bpm <= 400) grid.bpm = bpm; } },
++      { "beatgrid_offset", [](auto &grid, auto value)
++        { grid.offset = value.Get(0.0); } },
++      { "beatgrid_beats", [](auto &grid, auto value)
++        { grid.beatsPerBar = value.Get(4) == 6 ? 6 : 4; } },
++   }
++};
+diff --git a/src/BeatGrid.h b/src/BeatGrid.h
+new file mode 100644
+index 0000000..b86b7cf
+--- /dev/null
++++ b/src/BeatGrid.h
+@@ -0,0 +1,39 @@
++/*  SPDX-License-Identifier: GPL-2.0-or-later
++    The red beat grid drawn across the wave tracks */
++#pragma once
++
++#include <vector>
++#include "ClientData.h"
++#include "BeatGridAnchors.h"
++
++class AudacityProject;
++
++class AUDACITY_DLL_API BeatGrid final : public ClientData::Base
++{
++public:
++   static BeatGrid &Get(AudacityProject &project);
++   static const BeatGrid &Get(const AudacityProject &project);
++
++   //! Locked means the lines belong to the audio
++   bool IsLocked(const AudacityProject &project) const;
++   void Lock(AudacityProject &project);
++   void Unlock() { locked = false; }
++
++   //! Lines in [t0, t1), as project times
++   std::vector<BeatGridAnchors::Line> Lines(
++      const AudacityProject &project, double t0, double t1) const;
++   //! Seconds between beats of the unlocked grid
++   double BeatLength(const AudacityProject &project) const;
++   //! Index of the unlocked grid line near time t
++   long NearestIndex(const AudacityProject &project, double t) const;
++
++   //! Redraw the track panel; optionally record the change in history
++   static void Changed(AudacityProject &project, bool save = true);
++
++   bool visible{ false };
++   bool locked{ false };
++   bool snapToTimeline{ false };
++   double bpm{ 120 };
++   double offset{ 0 };
++   int beatsPerBar{ 4 };
++};
+diff --git a/src/BeatGridHandle.cpp b/src/BeatGridHandle.cpp
+new file mode 100644
+index 0000000..7a96c69
+--- /dev/null
++++ b/src/BeatGridHandle.cpp
+@@ -0,0 +1,95 @@
++/*  SPDX-License-Identifier: GPL-2.0-or-later */
++#include "BeatGridHandle.h"
++
++#include <cmath>
++#include <wx/cursor.h>
++#include "BeatGrid.h"
++#include "HitTestResult.h"
++#include "Project.h"
++#include "RefreshCode.h"
++#include "TrackPanelMouseEvent.h"
++#include "ViewInfo.h"
++
++UIHandlePtr BeatGridHandle::HitTest(
++   const TrackPanelMouseState &st, const AudacityProject *pProject)
++{
++   const auto &grid = BeatGrid::Get(*pProject);
++   if (!grid.visible || grid.snapToTimeline || grid.IsLocked(*pProject))
++      return {};
++   const auto &viewInfo = ViewInfo::Get(*pProject);
++   const auto x = st.state.GetX();
++   const auto t = viewInfo.PositionToTime(x, st.rect.x);
++   const auto index = grid.NearestIndex(*pProject, t);
++   const auto lineTime = grid.offset + index * grid.BeatLength(*pProject);
++   if (lineTime < 0 ||
++      std::abs(viewInfo.TimeToPosition(lineTime, st.rect.x) - x) > 3)
++      return {};
++   return std::make_shared<BeatGridHandle>(index);
++}
++
++BeatGridHandle::~BeatGridHandle() = default;
++
++auto BeatGridHandle::Click(
++   const TrackPanelMouseEvent &event, AudacityProject *pProject) -> Result
++{
++   const auto &grid = BeatGrid::Get(*pProject);
++   mOldBpm = grid.bpm;
++   mOldOffset = grid.offset;
++   mStartX = event.event.m_x;
++   mSlide = mIndex == 0 || event.event.ShiftDown();
++   return RefreshCode::RefreshNone;
++}
++
++auto BeatGridHandle::Drag(
++   const TrackPanelMouseEvent &event, AudacityProject *pProject) -> Result
++{
++   auto &grid = BeatGrid::Get(*pProject);
++   const auto &viewInfo = ViewInfo::Get(*pProject);
++   const auto delta =
++      viewInfo.PositionToTime(event.event.m_x, 0) -
++      viewInfo.PositionToTime(mStartX, 0);
++   if (mSlide)
++      grid.offset = mOldOffset + delta;
++   else {
++      // The first line stays put; the grabbed line follows the mouse
++      const auto span = mIndex * 60.0 / mOldBpm + delta;
++      const auto bpm = 60.0 * mIndex / span;
++      if (std::isfinite(bpm) && bpm >= 20 && bpm <= 400)
++         grid.bpm = bpm;
++   }
++   BeatGrid::Changed(*pProject, false);
++   return RefreshCode::RefreshNone;
++}
++
++HitTestPreview BeatGridHandle::Preview(
++   const TrackPanelMouseState &, AudacityProject *pProject)
++{
++   static wxCursor cursor{ wxCURSOR_SIZEWE };
++   const auto &grid = BeatGrid::Get(*pProject);
++   return {
++      XO("Beat grid, %.3f BPM: drag to stretch, Shift+drag to slide")
++         .Format(grid.bpm),
++      &cursor
++   };
++}
++
++auto BeatGridHandle::Release(const TrackPanelMouseEvent &,
++   AudacityProject *pProject, wxWindow *) -> Result
++{
++   BeatGrid::Changed(*pProject);
++   return RefreshCode::RefreshNone;
++}
++
++auto BeatGridHandle::Cancel(AudacityProject *pProject) -> Result
++{
++   auto &grid = BeatGrid::Get(*pProject);
++   grid.bpm = mOldBpm;
++   grid.offset = mOldOffset;
++   BeatGrid::Changed(*pProject, false);
++   return RefreshCode::RefreshNone;
++}
++
++std::shared_ptr<const Track> BeatGridHandle::FindTrack() const
++{
++   return {};
++}
+diff --git a/src/BeatGridHandle.h b/src/BeatGridHandle.h
+new file mode 100644
+index 0000000..41b630f
+--- /dev/null
++++ b/src/BeatGridHandle.h
+@@ -0,0 +1,33 @@
++/*  SPDX-License-Identifier: GPL-2.0-or-later
++    Drag a line of the unlocked beat grid to stretch or slide it */
++#pragma once
++
++#include "UIHandle.h"
++
++struct TrackPanelMouseState;
++
++class BeatGridHandle final : public UIHandle
++{
++public:
++   //! Null unless the pointer is on a draggable grid line
++   static UIHandlePtr HitTest(const TrackPanelMouseState &state,
++      const AudacityProject *pProject);
++
++   BeatGridHandle(long index) : mIndex{ index } {}
++   ~BeatGridHandle() override;
++
++   Result Click(const TrackPanelMouseEvent &event, AudacityProject *) override;
++   Result Drag(const TrackPanelMouseEvent &event, AudacityProject *) override;
++   HitTestPreview Preview(
++      const TrackPanelMouseState &state, AudacityProject *) override;
++   Result Release(const TrackPanelMouseEvent &event, AudacityProject *,
++      wxWindow *) override;
++   Result Cancel(AudacityProject *) override;
++   std::shared_ptr<const Track> FindTrack() const override;
++
++private:
++   const long mIndex;
++   double mOldBpm{}, mOldOffset{};
++   int mStartX{};
++   bool mSlide{};
++};
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 59fb745..14eb7ae 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -82,6 +82,11 @@ set( SOURCES
+       AudioPasteDialog.h
+       AutoRecoveryDialog.cpp
+       AutoRecoveryDialog.h
++      BeatGrid.cpp
++      BeatGrid.h
++      BeatGridHandle.cpp
++      BeatGridHandle.h
++      menus/BeatGridMenus.cpp
+       BatchCommandDialog.cpp
+       BatchCommandDialog.h
+       BatchCommands.cpp
+diff --git a/src/TrackPanel.cpp b/src/TrackPanel.cpp
+index 2bf5a7f..1148da3 100644
+--- a/src/TrackPanel.cpp
++++ b/src/TrackPanel.cpp
+@@ -45,6 +45,7 @@ is time to refresh some aspect of the screen.
+ 
+ 
+ #include "TrackPanel.h"
++#include "BeatGrid.h"
+ #include "TrackPanelConstants.h"
+ 
+ #include <wx/setup.h> // for wxUSE_* macros
+@@ -896,6 +897,41 @@ void TrackPanel::DrawTracks(wxDC * dc)
+    mTrackArtist->hasSolo = hasSolo;
+ 
+    this->CellularPanel::Draw( context, TrackArtist::NPasses );
++
++   DrawBeatGrid( context.dc );
++}
++
++void TrackPanel::DrawBeatGrid(wxDC &dc)
++{
++   const auto &project = *GetProject();
++   const auto &grid = BeatGrid::Get(project);
++   if (!grid.visible)
++      return;
++
++   const int left = mViewInfo->GetLeftOffset();
++   const int width = GetSize().GetWidth();
++   const auto lines = grid.Lines(project,
++      mViewInfo->PositionToTime(left, left),
++      mViewInfo->PositionToTime(width, left));
++   // When zoomed far out, draw only the bar lines
++   const bool crowded = mViewInfo->GetZoom() * grid.BeatLength(project) < 6;
++
++   const wxPen barPen{ wxColour{ 220, 0, 0 }, 2 };
++   const wxPen beatPen{ wxColour{ 235, 110, 110 }, 1, wxPENSTYLE_SHORT_DASH };
++
++   for (auto pTrack : GetTracks()->Any<const WaveTrack>()) {
++      const auto rect = FindTrackRect(pTrack);
++      if (rect.IsEmpty())
++         continue;
++      for (const auto &line : lines) {
++         const auto x = static_cast<int>(
++            mViewInfo->TimeToPosition(line.pos, left));
++         if (x < left || x >= width || (crowded && !line.bar))
++            continue;
++         dc.SetPen(line.bar ? barPen : beatPen);
++         dc.DrawLine(x, rect.GetTop(), x, rect.GetBottom());
++      }
++   }
+ }
+ 
+ void TrackPanel::SetBackgroundCell
+diff --git a/src/TrackPanel.h b/src/TrackPanel.h
+index 02018b4..44b85cd 100644
+--- a/src/TrackPanel.h
++++ b/src/TrackPanel.h
+@@ -167,6 +167,7 @@ public:
+ 
+ protected:
+    void DrawTracks(wxDC * dc);
++   void DrawBeatGrid(wxDC &dc);
+ 
+ public:
+    // Set the object that performs catch-all event handling when the pointer
+diff --git a/src/menus/BeatGridMenus.cpp b/src/menus/BeatGridMenus.cpp
+new file mode 100644
+index 0000000..3689c05
+--- /dev/null
++++ b/src/menus/BeatGridMenus.cpp
+@@ -0,0 +1,135 @@
++/*  SPDX-License-Identifier: GPL-2.0-or-later */
++#include <wx/numdlg.h>
++#include <wx/textdlg.h>
++#include "../BeatGrid.h"
++#include "../CommonCommandFlags.h"
++#include "AudacityMessageBox.h"
++#include "CommandContext.h"
++#include "CommandManager.h"
++#include "MenuRegistry.h"
++#include "Project.h"
++#include "ProjectHistory.h"
++#include "ProjectWindows.h"
++#include "ViewInfo.h"
++
++namespace {
++
++void Done(AudacityProject &project)
++{
++   BeatGrid::Changed(project);
++   CommandManager::Get(project).UpdateCheckmarks();
++}
++
++//! The grid can be edited only while it is free
++bool CheckFree(AudacityProject &project)
++{
++   if (!BeatGrid::Get(project).IsLocked(project))
++      return true;
++   AudacityMessageBox(XO("Unlock the beat grid first."));
++   return false;
++}
++
++void OnShow(const CommandContext &context)
++{
++   auto &grid = BeatGrid::Get(context.project);
++   grid.visible = !grid.visible;
++   Done(context.project);
++}
++
++void OnLock(const CommandContext &context)
++{
++   auto &project = context.project;
++   auto &grid = BeatGrid::Get(project);
++   if (grid.IsLocked(project)) {
++      grid.Unlock();
++      Done(project);
++      return;
++   }
++   grid.visible = true;
++   grid.Lock(project);
++   ProjectHistory::Get(project)
++      .PushState(XO("Locked beat grid to audio"), XO("Lock Beat Grid"));
++   Done(project);
++}
++
++void OnSnap(const CommandContext &context)
++{
++   if (CheckFree(context.project)) {
++      auto &grid = BeatGrid::Get(context.project);
++      grid.snapToTimeline = !grid.snapToTimeline;
++   }
++   Done(context.project);
++}
++
++void SetBeats(const CommandContext &context, int beats)
++{
++   if (CheckFree(context.project))
++      BeatGrid::Get(context.project).beatsPerBar = beats;
++   Done(context.project);
++}
++
++void OnFour(const CommandContext &context) { SetBeats(context, 4); }
++void OnSix(const CommandContext &context) { SetBeats(context, 6); }
++
++void OnTempo(const CommandContext &context)
++{
++   auto &project = context.project;
++   if (!CheckFree(project))
++      return;
++   auto &grid = BeatGrid::Get(project);
++   const auto text = wxGetTextFromUser(
++      XO("Beats per minute (20 to 400):").Translation(),
++      XO("Beat Grid Tempo").Translation(),
++      wxString::Format("%g", grid.bpm), &GetProjectFrame(project));
++   double bpm;
++   if (text.ToDouble(&bpm) && bpm >= 20 && bpm <= 400) {
++      grid.bpm = bpm;
++      grid.snapToTimeline = false;
++      grid.visible = true;
++      Done(project);
++   }
++}
++
++void OnStartHere(const CommandContext &context)
++{
++   auto &project = context.project;
++   if (!CheckFree(project))
++      return;
++   auto &grid = BeatGrid::Get(project);
++   grid.offset = ViewInfo::Get(project).selectedRegion.t0();
++   grid.snapToTimeline = false;
++   grid.visible = true;
++   Done(project);
++}
++
++using namespace MenuRegistry;
++
++#define GRID_CHECK(expr) Options{}.CheckTest( \
++   [](const AudacityProject &project){ \
++      const auto &grid = BeatGrid::Get(project); return (expr); })
++
++auto BeatGridMenu()
++{
++   static auto menu = std::shared_ptr{ Menu( wxT("BeatGrid"), XXO("Beat &Grid"),
++      Command( wxT("BeatGridShow"), XXO("&Show Grid"),
++         OnShow, AlwaysEnabledFlag, GRID_CHECK(grid.visible) ),
++      Command( wxT("BeatGridLock"), XXO("&Lock to Audio"),
++         OnLock, AudioIONotBusyFlag(), GRID_CHECK(grid.IsLocked(project)) ),
++      Command( wxT("BeatGridSnap"), XXO("Sn&ap to Timeline Beats"),
++         OnSnap, AlwaysEnabledFlag, GRID_CHECK(grid.snapToTimeline) ),
++      Command( wxT("BeatGridFour"), XXO("&4 Beats per Bar (4/4)"),
++         OnFour, AlwaysEnabledFlag, GRID_CHECK(grid.beatsPerBar == 4) ),
++      Command( wxT("BeatGridSix"), XXO("&6 Beats per Bar (6/4)"),
++         OnSix, AlwaysEnabledFlag, GRID_CHECK(grid.beatsPerBar == 6) ),
++      Command( wxT("BeatGridTempo"), XXO("Set &Tempo..."),
++         OnTempo, AlwaysEnabledFlag ),
++      Command( wxT("BeatGridStart"), XXO("Start Grid at &Cursor"),
++         OnStartHere, AlwaysEnabledFlag )
++   ) };
++   return menu;
++}
++
++AttachedItem sAttachment{ Indirect(BeatGridMenu()),
++   { wxT(""), { OrderingHint::After, wxT("Tracks") } } };
++
++}
+diff --git a/src/tracks/playabletrack/wavetrack/ui/WaveChannelView.cpp b/src/tracks/playabletrack/wavetrack/ui/WaveChannelView.cpp
+index 33c1984..78bc2cd 100644
+--- a/src/tracks/playabletrack/wavetrack/ui/WaveChannelView.cpp
++++ b/src/tracks/playabletrack/wavetrack/ui/WaveChannelView.cpp
+@@ -9,6 +9,7 @@ Paul Licameli split from TrackPanel.cpp
+ **********************************************************************/
+ 
+ #include "WaveChannelView.h"
++#include "../../../../BeatGridHandle.h"
+ 
+ #include <unordered_set>
+ 
+@@ -771,6 +772,13 @@ std::pair<
+    if (results.first)
+       return results;
+ 
++   // A grid line under the pointer takes precedence over selection
++   if (auto pHandle = BeatGridHandle::HitTest(state, pProject)) {
++      results.first = true;
++      results.second.push_back(pHandle);
++      return results;
++   }
++
+    auto pWaveChannelView = mwWaveChannelView.lock();
+    if ( pWaveChannelView && !state.state.HasModifiers() ) {
+       if ( auto pHandle = SubViewCloseHandle::HitTest(
